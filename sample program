@@ -1,0 +1,170 @@
+//DPU UUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUU
+#include <stdint.h>
+#include <defs.h>
+#include <DPU.h>
+#include <bitreverse.h>
+#include <mram.h>
+#include <perfcounter.h>
+#include <stdalign.h>
+#include <string.h>
+#include <wrap.h>
+
+#define NR_TASKLETS 16
+#define SAMPLES_PER_TASKLET 4096  // 64KB WRAM / (16*4 bytes)
+#define FEATURES 16
+
+__host int32_t *samples_x;  // Input features [samples][features]
+__host int32_t *labels_y;   // Ground truth labels
+__host float *weights;      // Model weights [features+1]
+__host float *gradients;    // Accumulated gradients
+
+__dma_aligned int32_t task_x[SAMPLES_PER_TASKLET * FEATURES];
+__dma_aligned int32_t task_y[SAMPLES_PER_TASKLET];
+__dma_aligned float task_weights[FEATURES + 1];
+float local_grad[FEATURES + 1];
+
+void compute_sigmoid(float z, float *sigmoid_out) {
+    if (z > 8.0f) *sigmoid_out = 1.0f;
+    else if (z < -8.0f) *sigmoid_out = 0.0f;
+    else *sigmoid_out = 1.0f / (1.0f + expf(-z));
+}
+
+void gradient_step() {
+    memset(local_grad, 0, sizeof(local_grad));
+    
+    for (int i = 0; i < SAMPLES_PER_TASKLET; i++) {
+        float z = task_weights[FEATURES];  // bias
+        for (int f = 0; f < FEATURES; f++) {
+            z += task_weights[f] * task_x[i * FEATURES + f];
+        }
+        
+        float sigmoid_z;
+        compute_sigmoid(z, &sigmoid_z);
+        float error = (task_y[i] - sigmoid_z);
+        
+        // Accumulate gradients
+        for (int f = 0; f < FEATURES; f++) {
+            local_grad[f] += error * task_x[i * FEATURES + f];
+        }
+        local_grad[FEATURES] += error;  // bias gradient
+    }
+}
+
+int main() {
+    uint32_t tasklet_id = me();
+    int32_t start_sample = tasklet_id * SAMPLES_PER_TASKLET;
+    
+    barrier_init(MUTEX, NR_TASKLETS);
+    
+    // Load data to WRAM (DMA from host)
+    dma_load_strided_2d(task_x, samples_x + start_sample, NR_TASKLETS, 
+                        SAMPLES_PER_TASKLET * sizeof(int32_t), FEATURES);
+    dma_load_strided(task_y, labels_y + start_sample, NR_TASKLETS, 
+                     SAMPLES_PER_TASKLET * sizeof(int32_t));
+    
+    for (int epoch = 0; epoch < 100; epoch++) {
+        // Copy current weights
+        dma_load(task_weights, weights, sizeof(task_weights));
+        barrier_wait(&MUTEX);
+        
+        gradient_step();
+        barrier_wait(&MUTEX);
+        
+        // Reduce gradients across tasklets (simplified)
+        dma_store_strided(local_grad, gradients, NR_TASKLETS, 
+                          sizeof(float) * (FEATURES + 1));
+    }
+    
+    return 0;
+}
+//HOSTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
+#include <assert.h>
+#include <dpu.h>
+#include <dpu_types.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "task.h"
+
+#define NR_DPUS 32
+#define LEARNING_RATE 0.001f
+#define TOTAL_SAMPLES (NR_DPUS * NR_TASKLETS * SAMPLES_PER_TASKLET)
+
+struct app_context {
+    float weights[FEATURES + 1];
+    float gradients[FEATURES + 1];
+    // MRAM buffers for data
+    int32_t *samples_x;
+    int32_t *labels_y;
+};
+
+static void generate_synthetic_data(int32_t *x, int32_t *y) {
+    for (int i = 0; i < TOTAL_SAMPLES; i++) {
+        for (int f = 0; f < FEATURES; f++) {
+            x[i * FEATURES + f] = rand() % 100 - 50;  // [-50,50]
+        }
+        // Simple linear boundary for labels
+        int32_t label = (x[i * FEATURES] + x[i * FEATURES + 1] > 0) ? 1 : 0;
+        y[i] = label;
+    }
+}
+
+int main(int argc, char **argv) {
+    struct app_context *ctx = malloc(sizeof(*ctx));
+    memset(ctx->weights, 0, sizeof(ctx->weights));  // Initialize to zero
+    
+    // Allocate MRAM buffers
+    size_t x_size = TOTAL_SAMPLES * FEATURES * sizeof(int32_t);
+    size_t y_size = TOTAL_SAMPLES * sizeof(int32_t);
+    
+    struct dpu_set *dpu_set;
+    dpu_alloc(NR_DPUS, NULL, &dpu_set);
+    
+    // Load DPU binary
+    dpu_load_from_file("task.xclbin", dpu_set);
+    
+    // Generate and transfer data
+    ctx->samples_x = malloc(x_size);
+    ctx->labels_y = malloc(y_size);
+    generate_synthetic_data(ctx->samples_x, ctx->labels_y);
+    
+    for (int epoch = 0; epoch < 100; epoch++) {
+        // Reset gradients
+        memset(ctx->gradients, 0, sizeof(ctx->gradients));
+        
+        // Transfer weights and data to DPUs
+        dpu_copy_to(dpu_set, "weights", 0, ctx->weights, sizeof(ctx->weights));
+        dpu_copy_to_mram_dpu_all(dpu_set, "samples_x", 0, ctx->samples_x, x_size);
+        dpu_copy_to_mram_dpu_all(dpu_set, "labels_y", 0, ctx->labels_y, y_size);
+        
+        // Run DPUs
+        dpu_launch(dpu_set, DPU_ASYNC);
+        dpu_sync(dpu_set);
+        
+        // Collect gradients
+        dpu_copy_from_mram_dpu_all(dpu_set, "gradients", 0, 
+                                   ctx->gradients, sizeof(ctx->gradients));
+        
+        // Update weights
+        for (int f = 0; f <= FEATURES; f++) {
+            ctx->weights[f] -= LEARNING_RATE * ctx->gradients[f];
+        }
+        
+        printf("Epoch %d completed\n", epoch);
+    }
+    
+    // Print final weights
+    printf("Final weights: ");
+    for (int f = 0; f <= FEATURES; f++) {
+        printf("%.4f ", ctx->weights[f]);
+    }
+    printf("\n");
+    
+    dpu_free(dpu_set);
+    free(ctx);
+    return 0;
+}
